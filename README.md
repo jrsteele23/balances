@@ -25,26 +25,43 @@ Requires Chrome or Edge on desktop or ChromeOS. The app uses the File System Acc
 
 ## Google Sheet sync (optional)
 
-The local `.sqlite` file stays the main copy. Sync copies everything to a Google Sheet in your account:
+Each device keeps its own local `.sqlite` file. A Google Sheet acts as the shared hub between your devices (laptop, phone, …).
 
-- **Sync to sheet** overwrites the sheet with your local data. Run it from Settings, or from the "Sync to sheet" button in the top bar when there are unsynced changes. You can also turn on **Sync automatically after each change**. Auto-sync only runs once you've signed in to Google during that session, so it never pops up a sign-in window by itself.
-- **Load from sheet…** replaces all local data with the sheet's contents, so edits you make in the sheet come back into the app. It downloads a backup `.sqlite` of your current data first. If the sheet has problems (unknown account, bad amount or date), nothing is loaded and the app lists the rows to fix.
+**Sync** fetches the sheet, merges it with this device's data, and writes the merged result back:
+- Every record has an `updated_at` time, and the newest version wins.
+- Deletions are remembered, so they reach the other devices too.
+- Edits on different devices merge. If you change Chase on the laptop and Ally on the phone, both changes survive.
+- A sync that finds nothing new doesn't touch the sheet.
+
+With **Sync automatically** turned on, a device syncs after each change, when you switch back to the app, and every minute while the app is open. Automatic sync starts once you've signed in to Google in that session. Use **Sync now** or the button in the top bar to sign in. A Google sign-in lasts about an hour; after that the top-bar button asks you to click again.
+
+**Replace this device's data with the sheet…** throws away this device's data and loads the sheet as-is. It downloads a backup first. Use it to set up a new device, or if a device's data is wrong.
+
+### Setting up another device
+1. On a device that's already set up: **Settings → Save settings to file**. This saves `balances-settings.json`, which holds the Client ID and spreadsheet link but no balances.
+2. Copy that file to the other device by email, Drive, USB, etc.
+3. On the other device: create or open a data file, then **Settings → Load settings from file…**, and click **Sync now**.
+
+If the other device already had its own separately entered data, use **Replace this device's data with the sheet…** once instead of **Sync now**. Otherwise you'll end up with duplicates.
 
 ### Sheet layout
 
 | Tab | Columns |
 |---|---|
-| **Current** | Read-only view, rewritten on every sync and ignored on load: each active account's latest balance, plus `counts_as` (negative for liabilities) for your own formulas |
-| **Entries** | `entry_id, account_id, account, amount, entered_at, note, save_batch_id, saved_at` |
-| **Accounts** | `account_id, name, type_id, type, sort_order, archived, created_at` |
-| **Types** | `type_id, name, kind, total_id, total_to, sort_order` |
-| **Totals** | `total_id, name, sort_order` |
+| **Current** | Read-only view, rewritten on sync and ignored when reading: latest balance per active account, plus `counts_as` (negative for liabilities) for your own formulas |
+| **Entries** | `entry_id, account_id, account, amount, entered_at, note, save_batch_id, saved_at, updated_at` |
+| **Accounts** | `account_id, name, type_id, type, sort_order, archived, created_at, updated_at` |
+| **Types** | `type_id, name, kind, total_id, total_to, sort_order, updated_at` |
+| **Totals** | `total_id, name, sort_order, updated_at` |
+| **Deleted** | `table, id, deleted_at`: deletions, so they reach every device |
+| **_sync** | Bookkeeping that stops two devices from overwriting each other. Don't edit it. |
 
 Editing in the sheet:
-- Add a row with the **id column left blank** and it gets a new id on load.
-- References can be by id or by name. For example, an Entries row can leave `account_id` blank and just name the `account`, and an Accounts row can name its `type`.
-- Amounts are plain numbers. Dates are real date cells.
-- Deleting a row in the sheet deletes it locally on the next load.
+- **Change a value:** just edit it. The app notices the row differs and takes the sheet's version.
+- **Add a row:** leave the id and `updated_at` blank. You can refer to things by name instead of id, e.g. an Entries row with only `account` = "Chase", or an Accounts row with only `type`.
+- **Delete:** do it in the app. A row that just disappears from the sheet is treated as "not uploaded yet" and gets written back.
+
+Dates are real date cells in the spreadsheet's time zone (File → Settings in Google Sheets). Every device reads them back the same way, wherever it is.
 
 ### One-time Google setup (about 10 minutes)
 
@@ -58,11 +75,13 @@ The app signs in with your own free Google Cloud "Client ID". It asks only for a
 4. **Clients → Create client** → type **Web application**.
    - **Authorized JavaScript origins**: add `http://localhost:4173`, plus your GitHub Pages address (e.g. `https://<you>.github.io`) if you use it. Origins only, with no path.
    - Create it and copy the **Client ID** (ends in `.apps.googleusercontent.com`).
-5. In the app: **Settings → Google Sheet sync**, paste the Client ID, then **Save Client ID** → **Create a new spreadsheet**.
+5. In the app: **Settings → Google Sheet sync**, paste the Client ID, then **Save Client ID** → **Create a new spreadsheet**. Then turn on **Sync automatically** and use **Save settings to file** for your other devices.
+
+If sign-in says the app "has not completed the Google verification process" and "can only be accessed by developer-approved testers", add the Google account you're signing in with under **Audience → Test users**. Or click **Publish app** on that page; the limited permission this app uses needs no review.
 
 The first time you sign in, Google may say the app isn't verified. That's expected for a personal app: click **Continue**. You can leave the app in "Testing" mode for as long as you like.
 
-**Another computer:** use the same Client ID, then paste the spreadsheet's link into **Connect** and use **Load from sheet…**. Because of the limited permission, the app can only open spreadsheets that it created.
+Because of the limited permission, the app can only open spreadsheets it created. Every device must use the same Client ID; the settings file takes care of that.
 
 ## Hosting (no local build needed)
 
@@ -110,6 +129,9 @@ src/
 total_groups     id, name, sort_order
 account_types    id, name, sort_order, kind ('asset'|'liability'), total_group_id
 meta             key, value             -- settings + sync bookkeeping
+tombstones       tbl, id, deleted_at    -- deletions, for sync
+-- every synced table also has updated_at (kept current by triggers); ids are random
+-- so rows created on different devices never collide
 accounts         id, name, type_id (nullable), sort_order, archived, created_at
 save_batches     id, saved_at            -- one per click of Save (real clock time)
 balance_entries  id, account_id, amount_cents, entered_at, save_batch_id, note

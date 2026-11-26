@@ -1,17 +1,30 @@
-// Google Sheet sync. The local SQLite file stays the main copy; the sheet is a mirror.
-//   push(): overwrite the sheet with the full local data
-//   pull(): replace the local data with the sheet's contents (so hand edits in the sheet come back)
-// Auth uses Google Identity Services in the browser with the drive.file scope, which only
-// grants access to spreadsheets this app created, not the rest of your Drive.
+// Google Sheet sync between devices.
+//
+// The local SQLite file is each device's working copy; the Google Sheet is the shared hub.
+// "Sync" = fetch the sheet → merge it into the local data → write the merged result back.
+//
+// Merge rules (per row, matched by id):
+//   - Every row has updated_at (set by DB triggers on any local change); the newer version wins.
+//   - Deletions are kept as tombstones (table, id, deleted_at) so they propagate too.
+//   - If a row in the sheet differs from the local row but has the same updated_at, it was edited
+//     by hand in the sheet, so the sheet's version wins.
+//   - Rows with a blank id or updated_at in the sheet are new/hand-edited and are taken as-is.
+//   - A row that is simply missing from the sheet is NOT treated as deleted (it gets written back).
+//
+// Dates are written as real date cells in the spreadsheet's own time zone, so every device
+// reads them back identically regardless of the device's time zone.
+//
+// Auth uses Google Identity Services with the drive.file scope (only sheets this app created).
 
 import type { Database } from 'sql.js';
-import { all, tx } from './db';
+import { all, newId, tx } from './db';
 import { parseAmount } from './money';
 import { getMeta, getMetaNum, kindSign, listAccounts, setMeta } from './repo';
 import { getDb, mutate, onDataChange, touch } from './store';
 
 const SCOPE = 'https://www.googleapis.com/auth/drive.file';
 const API = 'https://sheets.googleapis.com/v4/spreadsheets';
+const nowIso = () => new Date().toISOString();
 
 // ======================= settings =======================
 
@@ -19,8 +32,7 @@ export interface SyncSettings {
   clientId: string | null;
   sheetId: string | null;
   autoSync: boolean;
-  lastPushAt: string | null;
-  lastPullAt: string | null;
+  lastSyncAt: string | null;
   pending: boolean; // local changes the sheet hasn't seen
 }
 
@@ -29,8 +41,7 @@ export function readSettings(db: Database = getDb()): SyncSettings {
     clientId: getMeta(db, 'google_client_id'),
     sheetId: getMeta(db, 'sheet_id'),
     autoSync: getMeta(db, 'auto_sync') === '1',
-    lastPushAt: getMeta(db, 'last_push_at'),
-    lastPullAt: getMeta(db, 'last_pull_at'),
+    lastSyncAt: getMeta(db, 'last_sync_at'),
     pending: getMetaNum(db, 'change_seq') > getMetaNum(db, 'synced_seq'),
   };
 }
@@ -43,6 +54,46 @@ export function sheetIdFromInput(input: string): string | null {
 }
 
 export const sheetUrl = (id: string) => `https://docs.google.com/spreadsheets/d/${id}/edit`;
+
+// ---- settings file (to move Client ID + sheet link between devices) ----
+
+const SETTINGS_FILE_TYPE = 'balances-settings';
+
+export function settingsFileContents(): string {
+  const s = readSettings();
+  return JSON.stringify(
+    {
+      type: SETTINGS_FILE_TYPE,
+      version: 1,
+      google_client_id: s.clientId,
+      spreadsheet_id: s.sheetId,
+      spreadsheet_url: s.sheetId ? sheetUrl(s.sheetId) : null,
+      auto_sync: s.autoSync,
+    },
+    null,
+    2,
+  );
+}
+
+export async function loadSettingsFile(text: string) {
+  let data: any;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error("That file isn't a Balances settings file.");
+  }
+  if (data?.type !== SETTINGS_FILE_TYPE) throw new Error("That file isn't a Balances settings file.");
+  const clientId = typeof data.google_client_id === 'string' && data.google_client_id.trim() ? data.google_client_id.trim() : null;
+  const rawId = typeof data.spreadsheet_id === 'string' ? data.spreadsheet_id.trim() : '';
+  const sheetId =
+    (/^[a-zA-Z0-9_-]+$/.test(rawId) ? rawId : null) ??
+    (typeof data.spreadsheet_url === 'string' ? sheetIdFromInput(data.spreadsheet_url) : null);
+  await mutate((db) => {
+    setMeta(db, 'google_client_id', clientId);
+    setMeta(db, 'sheet_id', sheetId);
+    setMeta(db, 'auto_sync', data.auto_sync ? '1' : null);
+  }, { track: false });
+}
 
 // ======================= status (in-memory) =======================
 
@@ -140,46 +191,72 @@ async function api<T = any>(tok: string, path: string, init: { method?: string; 
   return r.json();
 }
 
+// ======================= time zones / dates =======================
+
+const dtfCache = new Map<string, Intl.DateTimeFormat>();
+/** Offset of `tz` from UTC at the given instant, in ms (wall clock − UTC). */
+function tzOffset(tz: string, utcMs: number): number {
+  let f = dtfCache.get(tz);
+  if (!f) {
+    f = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit',
+    });
+    dtfCache.set(tz, f);
+  }
+  const p = Object.fromEntries(f.formatToParts(new Date(utcMs)).map((x) => [x.type, x.value]));
+  const wall = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second);
+  return wall - Math.floor(utcMs / 1000) * 1000;
+}
+
+// Sheets stores dates as serial days since 1899-12-30 (wall-clock time in the sheet's zone).
+function isoToSerial(iso: string, tz: string): number {
+  const ms = Date.parse(iso);
+  return (ms + tzOffset(tz, ms)) / 86_400_000 + 25569;
+}
+function serialToIso(serial: number, tz: string): string {
+  const wall = Math.round((serial - 25569) * 86_400_000);
+  let utc = wall - tzOffset(tz, wall);
+  utc = wall - tzOffset(tz, utc); // second pass settles DST edges
+  return new Date(utc).toISOString();
+}
+
 // ======================= sheet layout =======================
 
-// Tabs this app reads back on "Load from sheet". Columns are matched by header name.
-const HEADERS = {
-  Totals: ['total_id', 'name', 'sort_order'],
-  Types: ['type_id', 'name', 'kind', 'total_id', 'total_to', 'sort_order'],
-  Accounts: ['account_id', 'name', 'type_id', 'type', 'sort_order', 'archived', 'created_at'],
-  Entries: ['entry_id', 'account_id', 'account', 'amount', 'entered_at', 'note', 'save_batch_id', 'saved_at'],
-} as const;
-type DataTab = keyof typeof HEADERS;
-const DATA_TABS = Object.keys(HEADERS) as DataTab[];
+type Tbl = 'total_groups' | 'account_types' | 'accounts' | 'balance_entries';
+const TABLES: Tbl[] = ['total_groups', 'account_types', 'accounts', 'balance_entries'];
 
-// "Current" is a read-only convenience view, rewritten on every sync and ignored on load.
+/** Content columns compared/merged per table (besides id and updated_at). */
+const COLS: Record<Tbl, string[]> = {
+  total_groups: ['name', 'sort_order'],
+  account_types: ['name', 'kind', 'total_group_id', 'sort_order'],
+  accounts: ['name', 'type_id', 'sort_order', 'archived', 'created_at'],
+  balance_entries: ['account_id', 'amount_cents', 'entered_at', 'save_batch_id', 'note'],
+};
+
+
+const HEADERS: Record<string, string[]> = {
+  Totals: ['total_id', 'name', 'sort_order', 'updated_at'],
+  Types: ['type_id', 'name', 'kind', 'total_id', 'total_to', 'sort_order', 'updated_at'],
+  Accounts: ['account_id', 'name', 'type_id', 'type', 'sort_order', 'archived', 'created_at', 'updated_at'],
+  Entries: ['entry_id', 'account_id', 'account', 'amount', 'entered_at', 'note', 'save_batch_id', 'saved_at', 'updated_at'],
+  Deleted: ['table', 'id', 'deleted_at'],
+};
 const CURRENT_HEADERS = ['total_to', 'type', 'kind', 'account', 'balance', 'counts_as', 'entered_at'];
-const ALL_TABS = ['Current', ...DATA_TABS];
+const SYNC_TAB = '_sync';
+const READ_TABS = ['Totals', 'Types', 'Accounts', 'Entries', 'Deleted', SYNC_TAB];
+const ALL_TABS = ['Current', 'Totals', 'Types', 'Accounts', 'Entries', 'Deleted', SYNC_TAB];
 
-// Column formats applied after each push (0-based column indexes).
 const DATE_COLS: Record<string, number[]> = { Current: [6], Accounts: [6], Entries: [4, 7] };
 const MONEY_COLS: Record<string, number[]> = { Current: [4, 5], Entries: [3] };
 
-// Sheets stores dates as serial days since 1899-12-30, in local time.
-function isoToSerial(iso: string): number {
-  const d = new Date(iso);
-  return (d.getTime() - d.getTimezoneOffset() * 60_000) / 86_400_000 + 25569;
-}
-function serialToIso(serial: number): string {
-  const u = new Date(Math.round((serial - 25569) * 86_400_000));
-  return new Date(
-    u.getUTCFullYear(), u.getUTCMonth(), u.getUTCDate(),
-    u.getUTCHours(), u.getUTCMinutes(), u.getUTCSeconds(), u.getUTCMilliseconds(),
-  ).toISOString();
-}
-
-const dollars = (cents: number) => cents / 100;
-
-// ======================= push =======================
-
 type Cell = string | number | boolean;
+type Row = Record<string, any> & { id: number; updated_at: string };
 
-export function buildSheetData(db: Database): Record<string, Cell[][]> {
+// ======================= local → sheet =======================
+
+function buildSheetData(db: Database, tz: string, rev: number): Record<string, Cell[][]> {
+  const d = (iso: string | null) => (iso ? isoToSerial(iso, tz) : '');
   const totals = all<any>(db, 'SELECT * FROM total_groups ORDER BY sort_order, id');
   const types = all<any>(
     db,
@@ -189,51 +266,303 @@ export function buildSheetData(db: Database): Record<string, Cell[][]> {
   const accounts = all<any>(
     db,
     `SELECT a.*, t.name AS type FROM accounts a LEFT JOIN account_types t ON t.id = a.type_id
-      ORDER BY a.id`,
+      ORDER BY a.created_at, a.id`,
   );
   const entries = all<any>(
     db,
     `SELECT e.*, a.name AS account, b.saved_at FROM balance_entries e
-       JOIN accounts a ON a.id = e.account_id
+       LEFT JOIN accounts a ON a.id = e.account_id
        LEFT JOIN save_batches b ON b.id = e.save_batch_id
       ORDER BY e.entered_at, e.id`,
   );
+  const tombs = all<any>(db, 'SELECT * FROM tombstones ORDER BY deleted_at');
   const current = listAccounts(db, { archived: false });
 
   return {
     Current: [
       CURRENT_HEADERS,
       ...current.map((r) => [
-        r.total_group_name ?? '',
-        r.type_name ?? '',
-        r.kind ?? '',
-        r.name,
-        r.last_cents === null ? '' : dollars(r.last_cents),
-        r.last_cents === null ? '' : dollars(kindSign(r.kind) * r.last_cents),
-        r.last_at ? isoToSerial(r.last_at) : '',
+        r.total_group_name ?? '', r.type_name ?? '', r.kind ?? '', r.name,
+        r.last_cents === null ? '' : r.last_cents / 100,
+        r.last_cents === null ? '' : (kindSign(r.kind) * r.last_cents) / 100,
+        d(r.last_at),
       ]),
     ],
-    Totals: [[...HEADERS.Totals], ...totals.map((g) => [g.id, g.name, g.sort_order])],
+    Totals: [HEADERS.Totals, ...totals.map((g) => [g.id, g.name, g.sort_order, g.updated_at])],
     Types: [
-      [...HEADERS.Types],
-      ...types.map((t) => [t.id, t.name, t.kind, t.total_group_id ?? '', t.total_to ?? '', t.sort_order]),
+      HEADERS.Types,
+      ...types.map((t) => [t.id, t.name, t.kind, t.total_group_id ?? '', t.total_to ?? '', t.sort_order, t.updated_at]),
     ],
     Accounts: [
-      [...HEADERS.Accounts],
-      ...accounts.map((a) => [a.id, a.name, a.type_id ?? '', a.type ?? '', a.sort_order, !!a.archived, isoToSerial(a.created_at)]),
+      HEADERS.Accounts,
+      ...accounts.map((a) => [a.id, a.name, a.type_id ?? '', a.type ?? '', a.sort_order, !!a.archived, d(a.created_at), a.updated_at]),
     ],
     Entries: [
-      [...HEADERS.Entries],
+      HEADERS.Entries,
       ...entries.map((e) => [
-        e.id, e.account_id, e.account, dollars(e.amount_cents), isoToSerial(e.entered_at), e.note ?? '',
-        e.save_batch_id ?? '', e.saved_at ? isoToSerial(e.saved_at) : '',
+        e.id, e.account_id, e.account ?? '', e.amount_cents / 100, d(e.entered_at), e.note ?? '',
+        e.save_batch_id ?? '', d(e.saved_at), e.updated_at,
       ]),
     ],
+    Deleted: [HEADERS.Deleted, ...tombs.map((t) => [t.tbl, t.id, t.deleted_at])],
+    [SYNC_TAB]: [['rev', rev], ['note', 'Used by the Balances app to coordinate syncing. Do not edit.']],
   };
 }
 
-async function ensureTabs(tok: string, sheetId: string): Promise<Record<string, number>> {
-  const meta = await api(tok, `/${sheetId}?fields=sheets.properties(sheetId,title)`);
+// ======================= sheet → rows =======================
+
+const str = (v: Cell | undefined) => (v === undefined || v === null ? '' : String(v).trim());
+function num(v: Cell | undefined): number | null {
+  if (v === undefined || v === null || v === '') return null;
+  const n = typeof v === 'number' ? v : Number(String(v).trim());
+  return Number.isFinite(n) ? n : null;
+}
+function centsOf(v: Cell | undefined): number | null {
+  if (typeof v === 'number') return Math.round(v * 100);
+  const p = parseAmount(str(v));
+  return p.kind === 'ok' ? p.cents : null;
+}
+function dateOf(v: Cell | undefined, tz: string): string | null {
+  if (typeof v === 'number') return serialToIso(v, tz);
+  const s = str(v);
+  if (!s) return null;
+  const d = new Date(s);
+  return isNaN(d.getTime()) ? null : d.toISOString();
+}
+const truthy = (v: Cell | undefined) => v === true || ['true', 'yes', 'y', '1', 'x'].includes(str(v).toLowerCase());
+const isoOrNull = (v: Cell | undefined) => {
+  const s = str(v);
+  return s && !isNaN(Date.parse(s)) ? new Date(s).toISOString() : null;
+};
+
+interface Remote {
+  rows: Record<Tbl, Row[]>;
+  batches: Map<number, string>;
+  tombs: Map<string, string>; // "tbl:id" -> deleted_at
+  rev: number;
+  raw: Record<string, Cell[][]>;
+}
+
+function readTab(values: Cell[][] | undefined) {
+  const v = values ?? [];
+  const header = (v[0] ?? []).map((h) => str(h).toLowerCase());
+  const rows: { row: number; get: (c: string) => Cell | undefined }[] = [];
+  v.slice(1).forEach((cells, i) => {
+    if (!cells.some((c) => c !== '' && c !== null && c !== undefined)) return;
+    rows.push({
+      row: i + 2,
+      get: (c) => {
+        const j = header.indexOf(c);
+        const x = j < 0 ? undefined : cells[j];
+        return x === '' || x === null ? undefined : x;
+      },
+    });
+  });
+  return rows;
+}
+
+function parseRemote(db: Database, raw: Record<string, Cell[][]>, tz: string): Remote {
+  const errors: string[] = [];
+  const now = nowIso();
+  const local = (sql: string) => all<{ id: number; name: string }>(db, sql);
+  const findByName = (list: { id: number; name: string }[], name: string) =>
+    list.find((x) => x.name.toLowerCase() === name.toLowerCase());
+
+  // Resolve a reference given as an id and/or a name. undefined = intentionally blank.
+  const resolve = (
+    what: string, where: string, id: number | null, name: string,
+    remote: { id: number; name: string }[], localSql: string,
+  ): number | null | undefined => {
+    if (id !== null) return id;
+    if (!name) return undefined;
+    const hit = findByName(remote, name) ?? findByName(local(localSql), name);
+    if (!hit) errors.push(`${where}: unknown ${what} "${name}"`);
+    return hit ? hit.id : null;
+  };
+
+  const seenIds = new Set<string>();
+  const idFor = (tab: string, row: number, v: Cell | undefined) => {
+    const id = num(v) ?? newId();
+    const key = `${tab}:${id}`;
+    if (seenIds.has(key)) errors.push(`${tab} row ${row}: duplicate id ${id}`);
+    seenIds.add(key);
+    return id;
+  };
+  const upd = (v: Cell | undefined) => isoOrNull(v) ?? now; // blank = edited by hand just now
+
+  const totals: Row[] = readTab(raw.Totals).map((r) => {
+    const name = str(r.get('name'));
+    if (!name) errors.push(`Totals row ${r.row}: name is empty`);
+    return { id: idFor('Totals', r.row, r.get('total_id')), name, sort_order: num(r.get('sort_order')) ?? r.row, updated_at: upd(r.get('updated_at')) };
+  });
+
+  const types: Row[] = readTab(raw.Types).map((r) => {
+    const where = `Types row ${r.row}`;
+    const name = str(r.get('name'));
+    if (!name) errors.push(`${where}: name is empty`);
+    const g = resolve('total', where, num(r.get('total_id')), str(r.get('total_to')), totals as any, 'SELECT id, name FROM total_groups');
+    return {
+      id: idFor('Types', r.row, r.get('type_id')), name,
+      kind: str(r.get('kind')).toLowerCase() === 'liability' ? 'liability' : 'asset',
+      total_group_id: g ?? null, sort_order: num(r.get('sort_order')) ?? r.row, updated_at: upd(r.get('updated_at')),
+    };
+  });
+
+  const accounts: Row[] = readTab(raw.Accounts).map((r) => {
+    const where = `Accounts row ${r.row}`;
+    const name = str(r.get('name'));
+    if (!name) errors.push(`${where}: name is empty`);
+    const t = resolve('type', where, num(r.get('type_id')), str(r.get('type')), types as any, 'SELECT id, name FROM account_types');
+    return {
+      id: idFor('Accounts', r.row, r.get('account_id')), name, type_id: t ?? null,
+      sort_order: num(r.get('sort_order')) ?? r.row, archived: truthy(r.get('archived')) ? 1 : 0,
+      created_at: dateOf(r.get('created_at'), tz) ?? now, updated_at: upd(r.get('updated_at')),
+    };
+  });
+
+  const batches = new Map<number, string>();
+  const entries: Row[] = readTab(raw.Entries).map((r) => {
+    const where = `Entries row ${r.row}`;
+    const a = resolve('account', where, num(r.get('account_id')), str(r.get('account')), accounts as any, 'SELECT id, name FROM accounts');
+    if (a === undefined) errors.push(`${where}: account is missing`);
+    const cents = centsOf(r.get('amount'));
+    if (cents === null) errors.push(`${where}: amount is missing or not a number`);
+    const at = dateOf(r.get('entered_at'), tz);
+    if (!at) errors.push(`${where}: entered_at is missing or not a date`);
+    const batch = num(r.get('save_batch_id'));
+    if (batch !== null && !batches.has(batch)) batches.set(batch, dateOf(r.get('saved_at'), tz) ?? at ?? now);
+    return {
+      id: idFor('Entries', r.row, r.get('entry_id')), account_id: a ?? 0, amount_cents: cents ?? 0,
+      entered_at: at ?? now, save_batch_id: batch, note: str(r.get('note')) || null, updated_at: upd(r.get('updated_at')),
+    };
+  });
+
+  const tombs = new Map<string, string>();
+  for (const r of readTab(raw.Deleted)) {
+    const tbl = str(r.get('table'));
+    const id = num(r.get('id'));
+    const at = isoOrNull(r.get('deleted_at'));
+    if (TABLES.includes(tbl as Tbl) && id !== null && at) tombs.set(`${tbl}:${id}`, at);
+  }
+
+  const syncTab = raw[SYNC_TAB] ?? [];
+  const rev = num(syncTab[0]?.[1]) ?? 0;
+
+  if (errors.length) {
+    const shown = errors.slice(0, 8).join('\n');
+    throw new Error(`The sheet has problems, so nothing was synced. Fix these in the sheet:\n${shown}${errors.length > 8 ? `\n…and ${errors.length - 8} more` : ''}`);
+  }
+  return { rows: { total_groups: totals, account_types: types, accounts, balance_entries: entries }, batches, tombs, rev, raw };
+}
+
+// ======================= merge =======================
+
+function norm(v: unknown) {
+  if (v === undefined || v === '' || v === null) return null;
+  if (typeof v === 'boolean') return v ? 1 : 0;
+  return v;
+}
+const differs = (tbl: Tbl, a: Row, b: Row) => COLS[tbl].some((c) => norm(a[c]) !== norm(b[c]));
+
+function insertRow(db: Database, tbl: Tbl, r: Row) {
+  const cols = ['id', ...COLS[tbl], 'updated_at'];
+  db.run(`INSERT INTO ${tbl} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`, cols.map((c) => norm(r[c]) as any));
+}
+function updateRow(db: Database, tbl: Tbl, r: Row) {
+  const cols = [...COLS[tbl], 'updated_at'];
+  db.run(`UPDATE ${tbl} SET ${cols.map((c) => `${c} = ?`).join(', ')} WHERE id = ?`, [...cols.map((c) => norm(r[c]) as any), r.id]);
+}
+
+/** Merge the sheet into the local DB. Runs with triggers paused. Returns number of local changes. */
+function mergeRemote(db: Database, remote: Remote): number {
+  const now = nowIso();
+  let changed = 0;
+  tx(db, () => {
+    setMeta(db, 'sync_applying', '1');
+
+    // Union of tombstones (latest deletion wins).
+    const tombs = new Map<string, string>();
+    for (const t of all<{ tbl: string; id: number; deleted_at: string }>(db, 'SELECT * FROM tombstones')) tombs.set(`${t.tbl}:${t.id}`, t.deleted_at);
+    for (const [k, at] of remote.tombs) {
+      if (!tombs.has(k) || at > tombs.get(k)!) {
+        tombs.set(k, at);
+        const [tbl, id] = k.split(':');
+        db.run('INSERT OR REPLACE INTO tombstones (tbl, id, deleted_at) VALUES (?, ?, ?)', [tbl, Number(id), at]);
+      }
+    }
+    const dropTomb = (k: string) => {
+      tombs.delete(k);
+      const [tbl, id] = k.split(':');
+      db.run('DELETE FROM tombstones WHERE tbl = ? AND id = ?', [tbl, Number(id)]);
+    };
+
+    for (const [id, savedAt] of remote.batches) db.run('INSERT OR IGNORE INTO save_batches (id, saved_at) VALUES (?, ?)', [id, savedAt]);
+
+    for (const tbl of TABLES) {
+      const local = new Map(all<Row>(db, `SELECT * FROM ${tbl}`).map((r) => [r.id, r]));
+      for (const r of remote.rows[tbl]) {
+        const k = `${tbl}:${r.id}`;
+        const tomb = tombs.get(k);
+        if (tomb && tomb >= r.updated_at) continue; // deleted after this version
+        if (tomb) dropTomb(k); // edited after it was deleted: keep it
+        const l = local.get(r.id);
+        if (!l) {
+          insertRow(db, tbl, r);
+          changed++;
+        } else if (r.updated_at > l.updated_at) {
+          updateRow(db, tbl, r);
+          changed++;
+        } else if (r.updated_at === l.updated_at && differs(tbl, r, l)) {
+          updateRow(db, tbl, { ...r, updated_at: now }); // hand-edited in the sheet
+          changed++;
+        }
+      }
+      for (const l of local.values()) {
+        const k = `${tbl}:${l.id}`;
+        const tomb = tombs.get(k);
+        if (!tomb) continue;
+        if (tomb >= l.updated_at) {
+          db.run(`DELETE FROM ${tbl} WHERE id = ?`, [l.id]);
+          changed++;
+        } else {
+          dropTomb(k);
+        }
+      }
+    }
+
+    // Clean up references to things deleted on another device.
+    for (const e of all<{ id: number }>(db, 'SELECT id FROM balance_entries WHERE account_id NOT IN (SELECT id FROM accounts)')) {
+      db.run('DELETE FROM balance_entries WHERE id = ?', [e.id]);
+      db.run('INSERT OR REPLACE INTO tombstones (tbl, id, deleted_at) VALUES (?, ?, ?)', ['balance_entries', e.id, now]);
+      changed++;
+    }
+    db.run(`UPDATE accounts SET type_id = NULL, updated_at = ? WHERE type_id IS NOT NULL AND type_id NOT IN (SELECT id FROM account_types)`, [now]);
+    db.run(`UPDATE account_types SET total_group_id = NULL, updated_at = ? WHERE total_group_id IS NOT NULL AND total_group_id NOT IN (SELECT id FROM total_groups)`, [now]);
+
+    setMeta(db, 'sync_applying', null);
+  });
+  return changed;
+}
+
+/** Replace all local data with the sheet (recovery / first-time setup of a device). */
+function replaceWithRemote(db: Database, remote: Remote) {
+  tx(db, () => {
+    setMeta(db, 'sync_applying', '1');
+    for (const t of ['balance_entries', 'save_batches', 'accounts', 'account_types', 'total_groups', 'tombstones']) db.run(`DELETE FROM ${t}`);
+    for (const [k, at] of remote.tombs) {
+      const [tbl, id] = k.split(':');
+      db.run('INSERT INTO tombstones (tbl, id, deleted_at) VALUES (?, ?, ?)', [tbl, Number(id), at]);
+    }
+    for (const [id, savedAt] of remote.batches) db.run('INSERT INTO save_batches (id, saved_at) VALUES (?, ?)', [id, savedAt]);
+    for (const tbl of TABLES) for (const r of remote.rows[tbl]) insertRow(db, tbl, r);
+    setMeta(db, 'sync_applying', null);
+  });
+}
+
+// ======================= sheet I/O =======================
+
+async function ensureTabs(tok: string, sheetId: string): Promise<{ tz: string; ids: Record<string, number> }> {
+  const meta = await api(tok, `/${sheetId}?fields=properties.timeZone,sheets.properties(sheetId,title)`);
   const ids: Record<string, number> = {};
   for (const s of meta.sheets ?? []) ids[s.properties.title] = s.properties.sheetId;
   const missing = ALL_TABS.filter((t) => !(t in ids));
@@ -247,15 +576,37 @@ async function ensureTabs(tok: string, sheetId: string): Promise<Record<string, 
       if (p) ids[p.title] = p.sheetId;
     }
   }
-  return ids;
+  return { tz: meta.properties?.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone, ids };
 }
+
+async function readSheet(tok: string, sheetId: string): Promise<Record<string, Cell[][]>> {
+  const q = READ_TABS.map((t) => `ranges=${encodeURIComponent(`'${t}'`)}`).join('&');
+  const res = await api(tok, `/${sheetId}/values:batchGet?${q}&valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=SERIAL_NUMBER`);
+  const raw: Record<string, Cell[][]> = {};
+  READ_TABS.forEach((t, i) => (raw[t] = res.valueRanges?.[i]?.values ?? []));
+  return raw;
+}
+
+async function readRev(tok: string, sheetId: string): Promise<number> {
+  const res = await api(tok, `/${sheetId}/values/${encodeURIComponent(`'${SYNC_TAB}'!B1`)}?valueRenderOption=UNFORMATTED_VALUE`);
+  return num(res.values?.[0]?.[0]) ?? 0;
+}
+
+// Sheets drops trailing empty cells, so compare rows with those trimmed.
+const trimRow = (r: Cell[]) => {
+  const out = r.map((c) => (c === null || c === undefined ? '' : c));
+  while (out.length && out[out.length - 1] === '') out.pop();
+  return out;
+};
+const sameTab = (a: Cell[][] = [], b: Cell[][] = []) =>
+  JSON.stringify(a.map(trimRow).filter((r) => r.length)) === JSON.stringify(b.map(trimRow).filter((r) => r.length));
 
 function formatRequests(ids: Record<string, number>) {
   const reqs: unknown[] = [];
-  const colFormat = (sheetId: number, col: number, pattern: { type: string; pattern: string }) => ({
+  const colFormat = (sheetId: number, col: number, numberFormat: { type: string; pattern: string }) => ({
     repeatCell: {
       range: { sheetId, startRowIndex: 1, startColumnIndex: col, endColumnIndex: col + 1 },
-      cell: { userEnteredFormat: { numberFormat: pattern } },
+      cell: { userEnteredFormat: { numberFormat } },
       fields: 'userEnteredFormat.numberFormat',
     },
   });
@@ -263,10 +614,7 @@ function formatRequests(ids: Record<string, number>) {
     const sheetId = ids[tab];
     if (sheetId === undefined) continue;
     reqs.push({
-      updateSheetProperties: {
-        properties: { sheetId, gridProperties: { frozenRowCount: 1 } },
-        fields: 'gridProperties.frozenRowCount',
-      },
+      updateSheetProperties: { properties: { sheetId, gridProperties: { frozenRowCount: 1 } }, fields: 'gridProperties.frozenRowCount' },
     });
     reqs.push({
       repeatCell: {
@@ -281,36 +629,66 @@ function formatRequests(ids: Record<string, number>) {
   return reqs;
 }
 
-async function pushTo(tok: string, sheetId: string) {
-  const db = getDb();
-  const data = buildSheetData(db);
-  const seq = getMetaNum(db, 'change_seq');
-  const ids = await ensureTabs(tok, sheetId);
-  await api(tok, `/${sheetId}/values:batchClear`, { method: 'POST', body: { ranges: ALL_TABS.map((t) => `'${t}'`) } });
+async function writeSheet(tok: string, sheetId: string, data: Record<string, Cell[][]>, ids: Record<string, number>) {
+  // Write first, then clear leftover rows below, so the sheet is never briefly empty.
   await api(tok, `/${sheetId}/values:batchUpdate`, {
     method: 'POST',
-    body: {
-      valueInputOption: 'RAW', // never interpret text as formulas
-      data: ALL_TABS.map((t) => ({ range: `'${t}'!A1`, values: data[t] })),
-    },
+    body: { valueInputOption: 'RAW', data: ALL_TABS.map((t) => ({ range: `'${t}'!A1`, values: data[t] })) },
+  });
+  await api(tok, `/${sheetId}/values:batchClear`, {
+    method: 'POST',
+    body: { ranges: ALL_TABS.map((t) => `'${t}'!A${data[t].length + 1}:Z`) },
   });
   await api(tok, `/${sheetId}:batchUpdate`, { method: 'POST', body: { requests: formatRequests(ids) } });
-  await mutate((d) => {
-    // Only mark as synced up to what we actually sent (a save may have landed meanwhile).
-    setMeta(d, 'synced_seq', String(Math.max(seq, getMetaNum(d, 'synced_seq'))));
-    setMeta(d, 'last_push_at', new Date().toISOString());
-  }, { track: false });
 }
 
-async function run<T>(fn: () => Promise<T>): Promise<T> {
-  setStatus(true, null);
+// ======================= sync =======================
+
+async function syncWith(tok: string, sheetId: string): Promise<number> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const { tz, ids } = await ensureTabs(tok, sheetId);
+    const raw = await readSheet(tok, sheetId);
+    const remote = parseRemote(getDb(), raw, tz);
+    const seq = getMetaNum(getDb(), 'change_seq');
+
+    const changed = await mutate((db) => mergeRemote(db, remote), { track: false });
+
+    // Write back only if the sheet differs from the merged data.
+    const data = buildSheetData(getDb(), tz, remote.rev + 1);
+    const needsWrite = ['Totals', 'Types', 'Accounts', 'Entries', 'Deleted'].some((t) => !sameTab(data[t], raw[t]));
+    if (needsWrite) {
+      if ((await readRev(tok, sheetId)) !== remote.rev) continue; // another device synced meanwhile: merge again
+      await writeSheet(tok, sheetId, data, ids);
+    }
+    await mutate((db) => {
+      setMeta(db, 'synced_seq', String(Math.max(seq, getMetaNum(db, 'synced_seq'))));
+      setMeta(db, 'last_sync_at', nowIso());
+    }, { track: false });
+    return changed;
+  }
+  throw new Error('Another device was syncing at the same moment. Try again.');
+}
+
+let running: Promise<unknown> | null = null;
+async function exclusive<T>(fn: () => Promise<T>): Promise<T> {
+  while (running) await running.catch(() => {});
+  const p = (async () => {
+    setStatus(true, null);
+    try {
+      const r = await fn();
+      setStatus(false, null);
+      return r;
+    } catch (e) {
+      // Quietly skip automatic syncs that just need a sign-in.
+      setStatus(false, e instanceof NeedsSignIn ? syncStatus.error : e instanceof Error ? e.message : String(e));
+      throw e;
+    }
+  })();
+  running = p;
   try {
-    const r = await fn();
-    setStatus(false, null);
-    return r;
-  } catch (e) {
-    setStatus(false, e instanceof Error ? e.message : String(e));
-    throw e;
+    return await p;
+  } finally {
+    if (running === p) running = null;
   }
 }
 
@@ -320,193 +698,66 @@ function requireClientId(): string {
   return id;
 }
 
-/** Send all local data to the sheet. interactive=false never opens a sign-in popup. */
-export function push(interactive = true) {
-  return run(async () => {
+/** Two-way sync with the sheet. interactive=false never opens a sign-in popup. */
+export function syncNow(interactive = true) {
+  return exclusive(async () => {
     const s = readSettings();
     if (!s.sheetId) throw new Error('No spreadsheet connected.');
     const tok = await getToken(requireClientId(), interactive);
-    await pushTo(tok, s.sheetId);
+    return syncWith(tok, s.sheetId);
   });
 }
 
 export function createSpreadsheet() {
-  return run(async () => {
+  return exclusive(async () => {
     const tok = await getToken(requireClientId(), true);
     const res = await api(tok, '', {
       method: 'POST',
-      body: {
-        properties: { title: 'Balances' },
-        sheets: ALL_TABS.map((title) => ({ properties: { title } })),
-      },
+      body: { properties: { title: 'Balances' }, sheets: ALL_TABS.map((title) => ({ properties: { title } })) },
     });
     await saveSetting('sheet_id', res.spreadsheetId);
-    await pushTo(tok, res.spreadsheetId);
+    await syncWith(tok, res.spreadsheetId);
     return res.spreadsheetId as string;
   });
 }
 
-// ======================= pull =======================
-
-interface ParsedSheet { [tab: string]: { row: number; get: (col: string) => Cell | undefined }[] }
-
-function readTabs(valueRanges: { range: string; values?: Cell[][] }[]): ParsedSheet {
-  const out: ParsedSheet = {};
-  DATA_TABS.forEach((tab, i) => {
-    const values = valueRanges[i]?.values ?? [];
-    const header = (values[0] ?? []).map((h) => String(h).trim().toLowerCase());
-    out[tab] = [];
-    values.slice(1).forEach((cells, idx) => {
-      if (!cells.some((c) => c !== '' && c !== null && c !== undefined)) return; // skip blank rows
-      out[tab].push({
-        row: idx + 2,
-        get: (col: string) => {
-          const j = header.indexOf(col);
-          const v = j < 0 ? undefined : cells[j];
-          return v === '' || v === null ? undefined : v;
-        },
-      });
-    });
-  });
-  return out;
-}
-
-const str = (v: Cell | undefined) => (v === undefined ? '' : String(v).trim());
-function num(v: Cell | undefined): number | null {
-  if (v === undefined) return null;
-  const n = typeof v === 'number' ? v : Number(String(v).trim());
-  return Number.isFinite(n) ? n : null;
-}
-function cents(v: Cell | undefined): number | null {
-  if (typeof v === 'number') return Math.round(v * 100);
-  const p = parseAmount(str(v));
-  return p.kind === 'ok' ? p.cents : null;
-}
-function dateIso(v: Cell | undefined): string | null {
-  if (typeof v === 'number') return serialToIso(v);
-  const s = str(v);
-  if (!s) return null;
-  const d = new Date(s);
-  return isNaN(d.getTime()) ? null : d.toISOString();
-}
-const truthy = (v: Cell | undefined) => v === true || ['true', 'yes', 'y', '1', 'x'].includes(str(v).toLowerCase());
-
-/** Assigns ids to rows with a blank id, and rejects duplicates. */
-function withIds<T extends { id: number | null; row: number }>(tab: string, rows: T[], errors: string[]): (T & { id: number })[] {
-  let max = Math.max(0, ...rows.map((r) => r.id ?? 0));
-  const seen = new Set<number>();
-  return rows.map((r) => {
-    const id = r.id ?? ++max;
-    if (seen.has(id)) errors.push(`${tab} row ${r.row}: duplicate id ${id}`);
-    seen.add(id);
-    return { ...r, id };
-  });
-}
-
-function byIdOrName<T extends { id: number; name: string }>(list: T[], id: number | null, name: string) {
-  if (id !== null) return list.find((x) => x.id === id) ?? null;
-  if (name) return list.find((x) => x.name.toLowerCase() === name.toLowerCase()) ?? null;
-  return undefined; // blank on purpose
-}
-
-function applySheet(db: Database, sheet: ParsedSheet) {
-  const errors: string[] = [];
-  const now = new Date().toISOString();
-
-  const totals = withIds('Totals', sheet.Totals.map((r) => ({
-    row: r.row, id: num(r.get('total_id')), name: str(r.get('name')), sort: num(r.get('sort_order')) ?? r.row,
-  })), errors);
-  totals.forEach((t) => !t.name && errors.push(`Totals row ${t.row}: name is empty`));
-
-  const types = withIds('Types', sheet.Types.map((r) => ({
-    row: r.row, id: num(r.get('type_id')), name: str(r.get('name')),
-    kind: str(r.get('kind')).toLowerCase() === 'liability' ? 'liability' : 'asset',
-    totalRef: [num(r.get('total_id')), str(r.get('total_to'))] as const,
-    sort: num(r.get('sort_order')) ?? r.row,
-  })), errors).map((t) => {
-    if (!t.name) errors.push(`Types row ${t.row}: name is empty`);
-    const g = byIdOrName(totals, ...t.totalRef);
-    if (g === null) errors.push(`Types row ${t.row}: unknown total "${t.totalRef[1] || t.totalRef[0]}"`);
-    return { ...t, totalId: g ? g.id : null };
-  });
-
-  const accounts = withIds('Accounts', sheet.Accounts.map((r) => ({
-    row: r.row, id: num(r.get('account_id')), name: str(r.get('name')),
-    typeRef: [num(r.get('type_id')), str(r.get('type'))] as const,
-    sort: num(r.get('sort_order')) ?? r.row, archived: truthy(r.get('archived')),
-    created: dateIso(r.get('created_at')) ?? now,
-  })), errors).map((a) => {
-    if (!a.name) errors.push(`Accounts row ${a.row}: name is empty`);
-    const t = byIdOrName(types, ...a.typeRef);
-    if (t === null) errors.push(`Accounts row ${a.row}: unknown type "${a.typeRef[1] || a.typeRef[0]}"`);
-    return { ...a, typeId: t ? t.id : null };
-  });
-
-  const entries = withIds('Entries', sheet.Entries.map((r) => ({
-    row: r.row, id: num(r.get('entry_id')),
-    acctRef: [num(r.get('account_id')), str(r.get('account'))] as const,
-    cents: cents(r.get('amount')), at: dateIso(r.get('entered_at')), note: str(r.get('note')) || null,
-    batch: num(r.get('save_batch_id')), savedAt: dateIso(r.get('saved_at')),
-  })), errors).map((e) => {
-    const a = byIdOrName(accounts, ...e.acctRef);
-    if (!a) errors.push(`Entries row ${e.row}: unknown or missing account "${e.acctRef[1] || e.acctRef[0] || ''}"`);
-    if (e.cents === null) errors.push(`Entries row ${e.row}: amount is missing or not a number`);
-    if (!e.at) errors.push(`Entries row ${e.row}: entered_at is missing or not a date`);
-    return { ...e, accountId: a ? a.id : 0 };
-  });
-
-  if (errors.length) {
-    const shown = errors.slice(0, 8).join('\n');
-    throw new Error(`The sheet has problems, so nothing was loaded:\n${shown}${errors.length > 8 ? `\n…and ${errors.length - 8} more` : ''}`);
-  }
-
-  const batches = new Map<number, string>();
-  for (const e of entries) if (e.batch !== null && !batches.has(e.batch)) batches.set(e.batch, e.savedAt ?? e.at!);
-
-  tx(db, () => {
-    for (const t of ['balance_entries', 'save_batches', 'accounts', 'account_types', 'total_groups']) db.run(`DELETE FROM ${t}`);
-    for (const g of totals) db.run('INSERT INTO total_groups (id, name, sort_order) VALUES (?, ?, ?)', [g.id, g.name, g.sort]);
-    for (const t of types) {
-      db.run('INSERT INTO account_types (id, name, kind, total_group_id, sort_order) VALUES (?, ?, ?, ?, ?)', [t.id, t.name, t.kind, t.totalId, t.sort]);
-    }
-    for (const a of accounts) {
-      db.run('INSERT INTO accounts (id, name, type_id, sort_order, archived, created_at) VALUES (?, ?, ?, ?, ?, ?)', [
-        a.id, a.name, a.typeId, a.sort, a.archived ? 1 : 0, a.created,
-      ]);
-    }
-    for (const [id, savedAt] of batches) db.run('INSERT INTO save_batches (id, saved_at) VALUES (?, ?)', [id, savedAt]);
-    for (const e of entries) {
-      db.run('INSERT INTO balance_entries (id, account_id, amount_cents, entered_at, save_batch_id, note) VALUES (?, ?, ?, ?, ?, ?)', [
-        e.id, e.accountId, e.cents, e.at, e.batch, e.note,
-      ]);
-    }
-    // Local now matches the sheet.
-    setMeta(db, 'synced_seq', String(getMetaNum(db, 'change_seq')));
-    setMeta(db, 'last_pull_at', now);
-  });
-
-  return { accounts: accounts.length, entries: entries.length };
-}
-
 /** Replace all local data with the sheet's contents. */
-export function pull() {
-  return run(async () => {
+export function replaceFromSheet() {
+  return exclusive(async () => {
     const s = readSettings();
     if (!s.sheetId) throw new Error('No spreadsheet connected.');
     const tok = await getToken(requireClientId(), true);
-    const q = DATA_TABS.map((t) => `ranges=${encodeURIComponent(`'${t}'`)}`).join('&');
-    const res = await api(tok, `/${s.sheetId}/values:batchGet?${q}&valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=SERIAL_NUMBER`);
-    const parsed = readTabs(res.valueRanges ?? []);
-    return mutate((db) => applySheet(db, parsed), { track: false });
+    const { tz } = await ensureTabs(tok, s.sheetId);
+    const remote = parseRemote(getDb(), await readSheet(tok, s.sheetId), tz);
+    await mutate((db) => {
+      replaceWithRemote(db, remote);
+      setMeta(db, 'synced_seq', String(getMetaNum(db, 'change_seq')));
+      setMeta(db, 'last_sync_at', nowIso());
+    }, { track: false });
+    return { accounts: remote.rows.accounts.length, entries: remote.rows.balance_entries.length };
   });
 }
 
-// ======================= auto-sync =======================
+// ======================= automatic sync =======================
 
+function autoReady() {
+  const s = readSettings();
+  return s.autoSync && !!s.sheetId && !!s.clientId && isSignedIn();
+}
+const quiet = () => syncNow(false).catch(() => {});
+
+// After a local change (debounced).
 let timer: number | undefined;
 onDataChange(() => {
-  const s = readSettings();
-  if (!s.autoSync || !s.sheetId || !s.clientId || !isSignedIn()) return;
+  if (!autoReady()) return;
   clearTimeout(timer);
-  timer = window.setTimeout(() => push(false).catch(() => {}), 1500);
+  timer = window.setTimeout(quiet, 1500);
 });
+
+// Pick up other devices' changes: when the app comes back to the foreground, and every minute while open.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && autoReady()) quiet();
+});
+window.setInterval(() => {
+  if (document.visibilityState === 'visible' && autoReady()) quiet();
+}, 60_000);

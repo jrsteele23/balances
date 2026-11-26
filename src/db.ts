@@ -53,6 +53,45 @@ const MIGRATIONS: string[] = [
     value TEXT
   );
   `,
+  // v4: multi-device sync. Every row carries updated_at (maintained by triggers), and
+  // deletions are remembered in tombstones so they can be merged across devices.
+  // Triggers are skipped while a sync is applying remote changes (meta.sync_applying).
+  `
+  CREATE TABLE tombstones (
+    tbl         TEXT    NOT NULL,
+    id          INTEGER NOT NULL,
+    deleted_at  TEXT    NOT NULL,
+    PRIMARY KEY (tbl, id)
+  );
+  ALTER TABLE total_groups ADD COLUMN updated_at TEXT NOT NULL DEFAULT '2000-01-01T00:00:00.000Z';
+  CREATE TRIGGER total_groups_ins AFTER INSERT ON total_groups WHEN (SELECT value FROM meta WHERE key = 'sync_applying') IS NULL
+    BEGIN UPDATE total_groups SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = NEW.id; END;
+  CREATE TRIGGER total_groups_upd AFTER UPDATE ON total_groups WHEN NEW.updated_at IS OLD.updated_at AND (SELECT value FROM meta WHERE key = 'sync_applying') IS NULL
+    BEGIN UPDATE total_groups SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = NEW.id; END;
+  CREATE TRIGGER total_groups_del AFTER DELETE ON total_groups WHEN (SELECT value FROM meta WHERE key = 'sync_applying') IS NULL
+    BEGIN INSERT OR REPLACE INTO tombstones (tbl, id, deleted_at) VALUES ('total_groups', OLD.id, strftime('%Y-%m-%dT%H:%M:%fZ','now')); END;
+  ALTER TABLE account_types ADD COLUMN updated_at TEXT NOT NULL DEFAULT '2000-01-01T00:00:00.000Z';
+  CREATE TRIGGER account_types_ins AFTER INSERT ON account_types WHEN (SELECT value FROM meta WHERE key = 'sync_applying') IS NULL
+    BEGIN UPDATE account_types SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = NEW.id; END;
+  CREATE TRIGGER account_types_upd AFTER UPDATE ON account_types WHEN NEW.updated_at IS OLD.updated_at AND (SELECT value FROM meta WHERE key = 'sync_applying') IS NULL
+    BEGIN UPDATE account_types SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = NEW.id; END;
+  CREATE TRIGGER account_types_del AFTER DELETE ON account_types WHEN (SELECT value FROM meta WHERE key = 'sync_applying') IS NULL
+    BEGIN INSERT OR REPLACE INTO tombstones (tbl, id, deleted_at) VALUES ('account_types', OLD.id, strftime('%Y-%m-%dT%H:%M:%fZ','now')); END;
+  ALTER TABLE accounts ADD COLUMN updated_at TEXT NOT NULL DEFAULT '2000-01-01T00:00:00.000Z';
+  CREATE TRIGGER accounts_ins AFTER INSERT ON accounts WHEN (SELECT value FROM meta WHERE key = 'sync_applying') IS NULL
+    BEGIN UPDATE accounts SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = NEW.id; END;
+  CREATE TRIGGER accounts_upd AFTER UPDATE ON accounts WHEN NEW.updated_at IS OLD.updated_at AND (SELECT value FROM meta WHERE key = 'sync_applying') IS NULL
+    BEGIN UPDATE accounts SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = NEW.id; END;
+  CREATE TRIGGER accounts_del AFTER DELETE ON accounts WHEN (SELECT value FROM meta WHERE key = 'sync_applying') IS NULL
+    BEGIN INSERT OR REPLACE INTO tombstones (tbl, id, deleted_at) VALUES ('accounts', OLD.id, strftime('%Y-%m-%dT%H:%M:%fZ','now')); END;
+  ALTER TABLE balance_entries ADD COLUMN updated_at TEXT NOT NULL DEFAULT '2000-01-01T00:00:00.000Z';
+  CREATE TRIGGER balance_entries_ins AFTER INSERT ON balance_entries WHEN (SELECT value FROM meta WHERE key = 'sync_applying') IS NULL
+    BEGIN UPDATE balance_entries SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = NEW.id; END;
+  CREATE TRIGGER balance_entries_upd AFTER UPDATE ON balance_entries WHEN NEW.updated_at IS OLD.updated_at AND (SELECT value FROM meta WHERE key = 'sync_applying') IS NULL
+    BEGIN UPDATE balance_entries SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = NEW.id; END;
+  CREATE TRIGGER balance_entries_del AFTER DELETE ON balance_entries WHEN (SELECT value FROM meta WHERE key = 'sync_applying') IS NULL
+    BEGIN INSERT OR REPLACE INTO tombstones (tbl, id, deleted_at) VALUES ('balance_entries', OLD.id, strftime('%Y-%m-%dT%H:%M:%fZ','now')); END;
+  `,
 ];
 
 function migrate(db: Database) {
@@ -83,6 +122,10 @@ export async function openDatabase(bytes?: Uint8Array): Promise<Database> {
 }
 
 // ---- small query helpers ----
+
+/** Random ids so rows created on different devices never collide (< 9e14, exact in a sheet cell). */
+export const newId = () => 1_000_000_000 + Math.floor(Math.random() * 899_000_000_000_000);
+
 
 export type Params = SqlValue[];
 

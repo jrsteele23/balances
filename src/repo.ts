@@ -1,7 +1,7 @@
 // All SQL lives here. Reads take the db directly; writes are called inside mutate().
 
 import type { Database } from 'sql.js';
-import { all, one, run, tx } from './db';
+import { all, newId, one, run, tx } from './db';
 
 export type Kind = 'asset' | 'liability';
 
@@ -65,9 +65,9 @@ export function listTotalGroups(db: Database): TotalGroup[] {
 export function addTotalGroup(db: Database, name: string) {
   run(
     db,
-    `INSERT INTO total_groups (name, sort_order)
-     VALUES (?, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM total_groups))`,
-    [name],
+    `INSERT INTO total_groups (id, name, sort_order)
+     VALUES (?, ?, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM total_groups))`,
+    [newId(), name],
   );
 }
 
@@ -100,9 +100,9 @@ export function listTypes(db: Database): AccountType[] {
 export function addType(db: Database, name: string, kind: Kind, totalGroupId: number | null) {
   run(
     db,
-    `INSERT INTO account_types (name, kind, total_group_id, sort_order)
-     VALUES (?, ?, ?, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM account_types))`,
-    [name, kind, totalGroupId],
+    `INSERT INTO account_types (id, name, kind, total_group_id, sort_order)
+     VALUES (?, ?, ?, ?, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM account_types))`,
+    [newId(), name, kind, totalGroupId],
   );
 }
 
@@ -163,7 +163,8 @@ const nextAccountOrder = (db: Database, typeId: number | null) =>
   )!.n;
 
 export function addAccount(db: Database, name: string, typeId: number | null) {
-  run(db, 'INSERT INTO accounts (name, type_id, sort_order, created_at) VALUES (?, ?, ?, ?)', [
+  run(db, 'INSERT INTO accounts (id, name, type_id, sort_order, created_at) VALUES (?, ?, ?, ?, ?)', [
+    newId(),
     name,
     typeId,
     nextAccountOrder(db, typeId),
@@ -223,9 +224,10 @@ export function listEntries(db: Database, accountId: number): Entry[] {
 /** The main Save: one batch, one new entry per changed account, all with the same date. */
 export function saveBalances(db: Database, items: { accountId: number; cents: number }[], enteredAt: string) {
   return tx(db, () => {
-    const batchId = run(db, 'INSERT INTO save_batches (saved_at) VALUES (?)', [nowIso()]);
+    const batchId = run(db, 'INSERT INTO save_batches (id, saved_at) VALUES (?, ?)', [newId(), nowIso()]);
     for (const it of items) {
-      run(db, 'INSERT INTO balance_entries (account_id, amount_cents, entered_at, save_batch_id) VALUES (?, ?, ?, ?)', [
+      run(db, 'INSERT INTO balance_entries (id, account_id, amount_cents, entered_at, save_batch_id) VALUES (?, ?, ?, ?, ?)', [
+        newId(),
         it.accountId,
         it.cents,
         enteredAt,
@@ -238,8 +240,9 @@ export function saveBalances(db: Database, items: { accountId: number; cents: nu
 
 export function addEntry(db: Database, accountId: number, cents: number, enteredAt: string, note: string | null) {
   tx(db, () => {
-    const batchId = run(db, 'INSERT INTO save_batches (saved_at) VALUES (?)', [nowIso()]);
-    run(db, 'INSERT INTO balance_entries (account_id, amount_cents, entered_at, save_batch_id, note) VALUES (?, ?, ?, ?, ?)', [
+    const batchId = run(db, 'INSERT INTO save_batches (id, saved_at) VALUES (?, ?)', [newId(), nowIso()]);
+    run(db, 'INSERT INTO balance_entries (id, account_id, amount_cents, entered_at, save_batch_id, note) VALUES (?, ?, ?, ?, ?, ?)', [
+      newId(),
       accountId,
       cents,
       enteredAt,

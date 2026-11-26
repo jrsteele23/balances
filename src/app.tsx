@@ -5,7 +5,8 @@ import { History } from './screens/History';
 import { Accounts } from './screens/Accounts';
 import { Types } from './screens/Types';
 import { Settings } from './screens/Settings';
-import { push, readSettings, syncStatus } from './sheets';
+import { isSignedIn, readSettings, syncNow, syncStatus } from './sheets';
+import { fmtTime } from './dates';
 
 const ignore = () => {};
 
@@ -62,16 +63,24 @@ function Screen({ route }: { route: Route }) {
 function SyncIndicator() {
   const sync = readSettings();
   if (!sync.sheetId || !sync.clientId) return null;
+  const go = () => syncNow(true).catch(() => {});
   if (syncStatus.busy) return <span class="sync-pill">Syncing…</span>;
   if (syncStatus.error) {
+    return <a class="sync-pill warn" href="#/settings" title={syncStatus.error}>Sync problem</a>;
+  }
+  if (!isSignedIn()) {
     return (
-      <a class="sync-pill warn" href="#/settings" title={syncStatus.error}>Sync problem</a>
+      <button type="button" class="sync-pill warn" title="Sign in to Google and sync with the sheet" onClick={go}>
+        {sync.pending ? 'Sync (unsynced changes)' : 'Sign in to sync'}
+      </button>
     );
   }
-  if (!sync.pending) return <span class="sync-pill ok" title="Google Sheet is up to date">Sheet ✓</span>;
+  if (sync.pending) {
+    return <button type="button" class="sync-pill warn" title="Sync with the Google Sheet" onClick={go}>Sync now</button>;
+  }
   return (
-    <button type="button" class="sync-pill warn" title="Copy local changes to the Google Sheet" onClick={() => push(true).catch(() => {})}>
-      Sync to sheet
+    <button type="button" class="sync-pill ok" title="Synced. Click to check for changes from other devices." onClick={go}>
+      Synced{sync.lastSyncAt ? ` ${fmtTime(sync.lastSyncAt)}` : ''} ✓
     </button>
   );
 }
