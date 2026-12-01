@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { Amount, useFlash } from '../components';
 import { fmtDate, fmtTime, fromLocalInput, toLocalInput } from '../dates';
-import { formatCents, parseAmount, type Parsed } from '../money';
+import { formatCents, parseAmount, signedDelta, type Parsed } from '../money';
 import { guardLink, setDirty } from '../nav';
 import { kindSign, listAccounts, saveBalances, type AccountRow, type Kind } from '../repo';
 import { getDb, mutate, useStore } from '../store';
@@ -45,6 +45,12 @@ function groupRows(rows: AccountRow[]): TotalSection[] {
 /** Assets added, liabilities subtracted. Accounts with no balance yet count as 0. */
 function sectionTotal(rows: AccountRow[], amountOf: (r: AccountRow) => number | null) {
   return rows.reduce((sum, r) => sum + kindSign(r.kind) * (amountOf(r) ?? 0), 0);
+}
+
+/** "→ 1,900.00 after save (+150.00)" — shown only when the value would change. */
+function AfterSave({ saved, pending }: { saved: number; pending: number }) {
+  if (pending === saved) return null;
+  return <>→ {formatCents(pending)} after save ({signedDelta(pending - saved)})</>;
 }
 
 export function Balances() {
@@ -167,7 +173,7 @@ export function Balances() {
                   <th>{sec.name ?? 'Not in a total'}</th>
                   <td class="col-num">{sec.name !== null && <Amount cents={saved} />}</td>
                   <td colSpan={2} class="muted small">
-                    {sec.name !== null && changedHere && pending !== saved && <>→ {formatCents(pending)} after save</>}
+                    {sec.name !== null && changedHere && <AfterSave saved={saved} pending={pending} />}
                   </td>
                 </tr>
               )}
@@ -184,7 +190,7 @@ export function Balances() {
                       </th>
                       <td class="col-num subtotal"><Amount cents={sub} /></td>
                       <td colSpan={2} class="muted small">
-                        {subPending !== sub && <>→ {formatCents(subPending)} after save</>}
+                        <AfterSave saved={sub} pending={subPending} />
                       </td>
                     </tr>
                   );
@@ -242,7 +248,7 @@ export function Balances() {
               <th>All totals</th>
               <td class="col-num"><Amount cents={grandSaved} /></td>
               <td colSpan={2} class="muted small">
-                {grandPending !== grandSaved && <>→ {formatCents(grandPending)} after save</>}
+                <AfterSave saved={grandSaved} pending={grandPending} />
               </td>
             </tr>
           </tfoot>
